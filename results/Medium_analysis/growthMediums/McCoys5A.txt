@@ -1,0 +1,46 @@
+Glycine
+L-Alanine
+L-Arginine hydrochloride
+L-Asparagine
+L-Aspartic acid
+L-Cysteine
+L-Glutamic Acid
+L-Glutamine
+L-Histidine hydrochloride-H2O
+L-Hydroxyproline
+L-Isoleucine
+L-Leucine
+L-Lysine hydrochloride
+L-Methionine
+L-Phenylalanine
+L-Proline
+L-Serine
+L-Threonine
+L-Tryptophan
+L-Tyrosine
+L-Valine
+
+Ascorbic Acid
+Biotin
+Choline chloride
+D-Calcium pantothenate
+Folic Acid
+Niacinamide
+Nicotinic acid (Niacin)
+Para-Aminobenzoic Acid
+Pyridoxal hydrochloride
+Pyridoxine hydrochloride
+Riboflavin
+Thiamine hydrochloride
+Vitamin B12
+i-Inositol
+Calcium Chloride (CaCl2)
+Magnesium Sulfate (MgSO4-7H2O)
+Potassium Chloride (KCl)
+Sodium Bicarbonate (NaHCO3)
+Sodium Chloride (NaCl)
+Sodium Phosphate monobasic (NaH2PO4-H2O)
+Bacto-Peptone
+D-Glucose (Dextrose)
+Glutathione (reduced)
+Phenol Red
