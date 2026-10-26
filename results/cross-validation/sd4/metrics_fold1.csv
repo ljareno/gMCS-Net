@@ -1,0 +1,2 @@
+fold,seed,epochs,validation_loss,lr,mlp_hidden,weight_decay,mlp_dropout,w_genes,w_gmcs,T,criterion,lam,delta,schedule,shift
+1,0,701,0.3216235637664795,0.003,8,0.001,0.0,2.31,1.0,8.0,MSE,5.0,True,constant,4.0

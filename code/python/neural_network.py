@@ -1,55 +1,121 @@
-
-# =========================
-# Imports
-# =========================
+# ==========================
+# gMCS-Net model definition
+# ==========================
+ 
+"""
+Neural network model for predicting gene essentiality from gene expression.
+ 
+The model (gMCS_Net) uses biologically-constrained sparse layers derived from
+Genetic Minimal Cut Sets (gMCSs) to structure the computation. All hyperparameters
+are passed at construction time and stored in the training checkpoint, so the model
+can be reconstructed exactly from the saved config without any additional arguments.
+ 
+The constant KNOCKOUT_SHIFT controls how a gene knockout is represented in the
+normalised expression space. Set it with --shift in train.py
+"""
 
 import torch.nn as nn
-import sys
-import os
 import numpy as np
 import pandas as pd
 import torch
-import torch.utils.data as du
-from torch.autograd import Variable
-import torch.nn as nn
 import torch.nn.functional as F
-from scipy import sparse # for genes_layer
-import torch_sparse
-import util
-from util import *
+from scipy import sparse
 from sparseLinearNew import SparseLinearNew
-from tqdm import tqdm
-import wandb
-import time
-from sklearn.metrics import matthews_corrcoef
-import pickle
+
+try:
+    import torch_sparse
+except ImportError:
+    torch_sparse = None
+
+# Default amount subtracted from a gene's normalised expression to simulate its knockout.
+# The value actually used is stored in the model (self.shift) and in the checkpoint config.
+KNOCKOUT_SHIFT = 5.0
 
 
 class gMCS_Net(nn.Module):
-    
     """
-    gMCS-Net model for predicting gene essentiality/viability from gene expression using sparse, biologically-constrained layers. 
-    
-    Args: 
-        - layer_connections: list-like with two arrays of [to, from] string IDs for connectivity.
-        - genes_ind: DataFrame mapping gene names <-> integer indices (two columns).
-        - gMCS_index: DataFrame mapping gMCS names <-> integer indices (two columns).
-        - threshold: float threshold used for initial bias value for genes activation layer.
-        - w_genes: initial weight value for genes activation layer.
-        - w_gmcs: initial weight value for gMCSs activation layer.
-        - T: temperature for smooth-min aggregation. 
-        - criterion: 'MSE' or 'MAE' loss.
-        - device: torch.device or None (auto-detects CUDA if available).
-    
+    Neural network for predicting gene essentiality from gene expression using
+    biologically-constrained sparse layers derived from Genetic Minimal Cut Sets (gMCSs).
+ 
+    Architecture
+    ------------
+    The network maps a normalised gene expression profile to an essentiality score
+    through four successive transformations:
+ 
+    1. Gene activation layer (input_layer + sigmoid squared):
+       Each gene's expression is mapped to an activity value in [0, 1]. The
+       pre-activation is computed by a sparse diagonal map (one weight and one bias
+       per gene) optionally augmented by a shared MLP that reads the full expression
+       profile and adds a per-gene correction, capturing cross-gene context that the
+       diagonal map cannot represent.
+ 
+    2. gMCS activation layer (sparse linear + sqrt + tanh):
+       Gene activities are aggregated within each gMCS via a sparse linear map whose
+       connectivity is fixed to the gMCS membership table. The sqrt and tanh implement
+       a fuzzy-OR over member genes: a gMCS is active when at least one member gene
+       is active. The gMCS weights are frozen throughout training.
+ 
+    3. Smooth-min aggregation (log-sum-exp):
+       A differentiable approximation to the minimum across all gMCS activities,
+       acting as a fuzzy-AND. A cell line is predicted to be robust if it retains
+       at least one intact gMCS.
+ 
+    4. Linear read-out:
+       A single affine unit maps the smooth-min value to the predicted essentiality
+       score. Initialised with weight 1 and bias -1.5.
+ 
+    Parameters
+    ----------
+        layer_connections: list of numpy.ndarray
+            Two-element list [layer1, layer2] as returned by
+            data_cv._layer_connections. Each array holds string (to, from) pairs
+            encoding the sparse connectivity.
+        genes_ind: pandas.DataFrame
+            Two-column table mapping integer indices (column 0) to gene IDs (column 1),
+            as returned by data_cv._generate_index.
+        gMCS_index: pandas.DataFrame
+            Two-column table mapping integer indices (column 0) to gMCS labels (column 1).
+        threshold: numpy.ndarray
+            Per-gene minimum of the normalised expression matrix (shape: n_genes).
+            Used to initialise the bias of the gene activation layer so that the
+            initial gene activity is near zero for every gene.
+        w_genes: float
+            Initial uniform weight for all connections in the gene activation layer.
+        w_gmcs: float
+            Initial uniform weight for all connections in the gMCS aggregation layer.
+        T: float
+            Temperature for the smooth-min (log-sum-exp) aggregation. Higher values
+            give a sharper approximation to the true minimum.
+        criterion: str
+            Base loss function: 'MSE' (mean squared error) or 'MAE' (mean
+            absolute error). Used by both reweighted_loss and stored for reference.
+        device: torch.device or None
+            Device for the threshold tensor. If None, CUDA is used when available,
+            otherwise CPU. The model itself should be moved to the target device with
+            .to(device) after construction.
+        mlp_hidden: int
+            Number of hidden units in the MLP input correction. Set to 0 to use the
+            diagonal gene activation layer only (no cross-gene context).
+        mlp_dropout: float
+            Dropout probability applied to the MLP hidden units during training.
+            0.0 disables dropout.
+        lam: float
+            Weight of the within-gene interaction term in reweighted_loss. 0.0
+            reduces the loss to the plain criterion. Positive values penalise errors
+            in the cell-line-specific component of essentiality.
+        delta_training: bool
+            If True, predict_grid subtracts the wild-type prediction from each
+            knockout prediction, training the model on the selective effect of the
+            knockout rather than on absolute essentiality.
+        shift: float
+            Amount subtracted from the normalised expression of the knocked-out gene (default 5.0).
     """
     
-    
-    def __init__(self, layer_connections, genes_ind, gMCS_index, threshold, w_genes, w_gmcs, T, criterion, device=None):
+    def __init__(self, layer_connections, genes_ind, gMCS_index, threshold, w_genes, w_gmcs, T, criterion, 
+                 device=None, mlp_hidden=0, mlp_dropout=0.0, lam=0.0, delta_training=False, shift=KNOCKOUT_SHIFT):
         super(gMCS_Net, self).__init__()
         
-        # -------------------------
-        # Store configuration
-        # -------------------------
+        # ---- store configuration ----
         self.layer_connections = layer_connections
         self.genes_ind = genes_ind
         self.gMCS_index = gMCS_index
@@ -59,47 +125,33 @@ class gMCS_Net(nn.Module):
         self.w_genes = w_genes
         self.w_gmcs = w_gmcs
         self.T = T
+        self.shift = float(shift)
         
-        print(f"[gMCS_Net] The loss function {self.criterion} was selected")
-        
-        # Dimensions
+        # ---- dimensions ----
         self.gene_dim = genes_ind.shape[0]
         self.gmcs_dim = gMCS_index.shape[0]
         
-        print("[gMCS_Net] Number of term-term hierarchy levels:", len(layer_connections))
-        print("[gMCS_Net] Initialize and define layer dim ... -> DONE")
-        
-        # -------------------------
-        # Build name -> index dictionaries
-        # -------------------------
-        #genes_ind/gMCS_index are expected to have columns [name, index]
+        # ---- name-to-index dictionaries ----
         genes_dict = pd.Series(genes_ind.iloc[:, 0].values, index=genes_ind.iloc[:, 1].values).to_dict()
         gmcs_dict = pd.Series(gMCS_index.iloc[:, 0].values, index=gMCS_index.iloc[:, 1].values).to_dict()
         
-        
-        # -------------------------
-        # Convert string connections to integer index tensors
-        # -------------------------
-        # gene -> gene connectivity
+        # ---- convert string connections to integer index tensors ----
+        # Gene-to-gene connectivity for the gene activation layer
         output_values = [genes_dict[term] for term in layer_connections[0][:,0]]
         input_values = [genes_dict[term] for term in layer_connections[0][:,1]]
         connections_layer_genes = torch.tensor((output_values, input_values))
         
-        # gene -> gMCS connectivity
+        # Gene-to-gMCS connectivity for the gMCSs activation layer
         output_values = [gmcs_dict[term] for term in layer_connections[1][:,0]]
         input_values = [genes_dict[term] for term in layer_connections[1][:,1]]
         connections_layer_gmcs = torch.tensor((output_values, input_values))
-
-        print("[gMCS_Net] Convert layer connections from text to numeric ... -> DONE")
         
-        # -------------------------
-        # Define modules
-        # -------------------------
-        # Genes activation layer: sparse linear with fixed connectivity + sigmoid
+        # ---- define modules ----
+        # Gene activation layer: sparse diagonal map + sigmoid
         self.add_module('genes_sparse', SparseLinearNew(self.gene_dim, self.gene_dim, connectivity = connections_layer_genes))
         self.add_module('genes_sigmoid', nn.Sigmoid())
         
-        # gMCSs activation layer: sparse linear with fixed connectivity + tanh
+        # gMCSs activation layer: sparse gene-to-gMCS map + tanh
         self.add_module('gmcs_sparse', SparseLinearNew(self.gene_dim, self.gmcs_dim, connectivity = connections_layer_gmcs))
         self.add_module('gmcs_tanh', nn.Tanh())
         
@@ -107,10 +159,7 @@ class gMCS_Net(nn.Module):
         self.add_module('linear_layer', nn.Linear(1, 1))
         
         
-        # -------------------------
-        # Initialize weights and biases
-        # -------------------------
-        
+        # ---- initialise weights and biases ----
         # Genes activation layer
         self._modules['genes_sparse'].weights.data = torch.tensor([self.w_genes] * self.gene_dim, dtype=torch.float32)
         self._modules['genes_sparse'].bias.data = torch.tensor(-self.threshold, dtype=torch.float32)
@@ -121,21 +170,70 @@ class gMCS_Net(nn.Module):
         self._modules['gmcs_sparse'].bias.data = torch.tensor([0] * self.gmcs_dim, dtype=torch.float32)
         
         # Final layer
-        self._modules['linear_layer'].weight.data = torch.tensor([[1]], dtype=torch.float32)  # Forma: [1, 1]
+        self._modules['linear_layer'].weight.data = torch.tensor([[1]], dtype=torch.float32)  # shape: [1, 1]
         self._modules['linear_layer'].bias.data = torch.tensor([-1.5], dtype=torch.float32)
         
-        # Freeze selected layers 
-        freeze_layers = [self.gmcs_sparse]
-        for fl in freeze_layers:
-            for param in fl.parameters():
-                param.requires_grad = False
+        # The gMCS connectivity encodes biological structure and is kept fixed during training
+        for param in self.gmcs_sparse.parameters():
+            param.requires_grad = False
+            
+        # ---- optional MLP input correction ----
+        # A small shared MLP reads the full expression profile and adds a per-gene correction
+        # to the pre-activation of the gene layer, allowing the network to capture cross-gene
+        # context that the diagonal map cannot represent.
+        #
+        # Pre-activation formula:
+        #   z = w (*) x + b  +  W2 · tanh( W1 · x + b1 ) + b2
+        #   activity = sigmoid(z) ** 2
+        #
+        # W1: (mlp_hidden, n_genes)
+        # W2: (n_genes, mlp_hidden)  — initialised to zero so training starts from the
+        #                               same point as the diagonal-only model; gradients
+        #                               reach W1 from the second update onwards.
+        # With mlp_hidden=0 the MLP is absent and the gene layer is diagonal only.
+        
+        self.mlp_hidden = int(mlp_hidden)
+        self.mlp_dropout = float(mlp_dropout)
+        if self.mlp_hidden > 0:
+            self.add_module('mlp_in', nn.Linear(self.gene_dim, self.mlp_hidden))
+            self.add_module('mlp_act', nn.Tanh())
+            self.add_module('mlp_drop', nn.Dropout(self.mlp_dropout)
+                                        if self.mlp_dropout > 0 else nn.Identity())
+            self.add_module('mlp_out', nn.Linear(self.mlp_hidden, self.gene_dim))
+            nn.init.zeros_(self._modules['mlp_out'].weight)
+            nn.init.zeros_(self._modules['mlp_out'].bias)
+            print(f"[gMCS_Net] MLP correction active: hidden={self.mlp_hidden}, "
+                  f"dropout={self.mlp_dropout:g}", flush=True)
+            
+        # ---- training objective settings ----
+        self.lam = float(lam)
+        self.delta_training = bool(delta_training)
+        if self.lam > 0:
+            print(f"[gMCS_Net] within-gene loss term active: lambda={self.lam:g}", flush=True)
+        if self.delta_training:
+            print("[gMCS_Net] delta training active: predictions are wild-type-corrected", flush=True)
         
    
     def select_criterion(self, criterion):
-        
         """
-        Return the selected loss function.
-        
+        Return the loss function corresponding to criterion.
+ 
+        Called once during __init__ and stored as self.criterion.
+ 
+        Parameters
+        ----------
+            criterion: str
+                'MSE' for mean squared error (nn.MSELoss), or 'MAE' for mean absolute error (nn.L1Loss).
+ 
+        Returns
+        -------
+            torch.nn.Module
+                The instantiated loss function.
+ 
+        Raises
+        ------
+            ValueError
+                If criterion is not 'MSE' or 'MAE'.
         """
         
         if criterion == 'MSE':
@@ -145,15 +243,59 @@ class gMCS_Net(nn.Module):
         else:
             raise ValueError("Invalid criterion. Please choose between 'MSE' and 'MAE'.")
     
+    
+    def input_layer(self, x):
+        """
+        Compute the pre-activation of the gene layer.
+ 
+        With mlp_hidden=0:
+            z = w (*) x + b (diagonal sparse map)
+ 
+        With mlp_hidden > 0:
+            z = w (*) x + b  +  W2 · tanh( W1 · x + b1 ) + b2
+ 
+        The result z is passed through sigmoid(z) ** 2 in forward to produce gene activity values in [0, 1].
+ 
+        Parameters
+        ----------
+            x: torch.Tensor
+                Normalised expression of shape (batch_size, n_genes).
+ 
+        Returns
+        -------
+            torch.Tensor
+                Pre-activation values of shape (batch_size, n_genes).
+        """
+
+        z = self._modules['genes_sparse'](x)
+        if getattr(self, 'mlp_hidden', 0) > 0:
+            hidden = self._modules['mlp_act'](self._modules['mlp_in'](x))
+            z = z + self._modules['mlp_out'](self._modules['mlp_drop'](hidden))
+        return z
+    
     def forward(self, x):
+        """
+        Forward pass: normalised expression profile → predicted essentiality score.
+ 
+        Parameters
+        ----------
+            x: torch.Tensor
+                Normalised expression of shape (batch_size, n_genes).
+ 
+        Returns
+        -------
+            torch.Tensor
+                Predicted essentiality scores of shape (batch_size,).
+        """
         
-        genes_activity  = self._modules['genes_sigmoid'](self._modules['genes_sparse'](x))
-        self.genes_activity = genes_activity # Optional analysis
+        # Gene activation: sigmoid(pre-activation)^2
+        genes_activity = self._modules['genes_sigmoid'](self.input_layer(x)) 
         genes_activity = genes_activity ** 2  
         
+        # gMCS activation: fuzzy-OR over member genes within each gMCS
         gmcs_activity = self._modules['gmcs_sparse'](genes_activity)
-        gmcs_activity = torch.sqrt(gmcs_activity)
-        gmcs_activity  = self._modules['gmcs_tanh'](gmcs_activity)
+        gmcs_activity = torch.sqrt(torch.clamp(gmcs_activity, min=1e-12))
+        gmcs_activity = self._modules['gmcs_tanh'](gmcs_activity)
         
         min_activity = -torch.logsumexp(-self.T * gmcs_activity, dim=-1, keepdim = True) / self.T
         
@@ -161,216 +303,96 @@ class gMCS_Net(nn.Module):
         
         return linear_output.view(-1)
     
-    def masked_loss(self, out, targets):
-        
+
+    def reweighted_loss(self, pred, target):
         """
-        Compute loss ignoring NaN targets (e.g., missing labels).
-        
+        Compute the training loss with an optional within-gene interaction term.
+ 
+        Base loss
+        ---------
+        criterion(pred, target) — MSE or MAE over all (gene, cell line) pairs.
+        This term is dominated by the per-gene mean essentiality (~87 % of variance).
+ 
+        Interaction term (when lam > 0)
+        ------------------------------------
+        Both prediction and target are centred by subtracting their per-gene mean
+        across cell lines, then the criterion is applied to the residuals:
+ 
+            L = criterion(P, Y) + lam * criterion(P - mean_gene(P), Y - mean_gene(Y))
+ 
+        This second term penalises errors in the cell-line-specific component of
+        essentiality. It requires pred and target to have shape
+        (n_genes, n_cell_lines) so that mean(dim=1) averages over cell lines
+        within each gene — the shape produced by predict_grid.
+ 
+        Parameters
+        ----------
+            pred: torch.Tensor
+                Predicted essentiality of shape (n_genes, n_cell_lines).
+            target: torch.Tensor
+                Measured essentiality of shape (n_genes, n_cell_lines).
+ 
+        Returns
+        -------
+            torch.Tensor
+                Scalar loss value.
         """
-        
-        mask = ~torch.isnan(targets)
-        mask = mask.squeeze(1)
-        out = out[mask]
-        targets = targets[mask]
-        loss = self.criterion(out, targets.squeeze())
+
+        loss = self.criterion(pred, target)
+        lam = float(getattr(self, 'lam', 0.0))
+        if lam > 0:
+            loss = loss + lam * self.criterion(pred - pred.mean(dim=1, keepdim=True),
+                                               target - target.mean(dim=1, keepdim=True))
         return loss
-    
-    def training_step(self, batch, optimizer):
-        
-        """
-        One optimization step on a batch:
-            - forward
-            - masked loss 
-            - backward + optimizer step 
-        """
-        
-        inputs, targets = batch
-        inputs, targets = inputs.to(self.device), targets.to(self.device)
-        out = self(inputs)
-        loss = self.masked_loss(out, targets)
-        loss.backward()
-        optimizer.step()
-        optimizer.zero_grad()
-        return {'loss': loss.detach()}
-    
-    def validation_step(self, batch):
-        
-        """
-        Evaluate loss on a batch without gradients.
-        
-        """
-        
-        inputs, targets = batch
-        inputs, targets = inputs.to(self.device), targets.to(self.device)
-        with torch.no_grad():
-            out = self(inputs) 
-            loss_val = self.masked_loss(out, targets)
-        return {'val_loss': loss_val.detach()}
-    
-    def training_epoch_end(self, outputs):
-        
-        """
-        Aggregate training losses across batche and return epoch-level summary. 
-        
-        """
-        
-        batch_losses = [x['loss'] for x in outputs]
-        epoch_loss = torch.stack(batch_losses).mean()   
-        return {'loss': epoch_loss.item()}
 
-    def validation_epoch_end(self, outputs):
-        
+    def predict_grid(self, expression, cell_idx, gene_idx, delta=None):
         """
-        Aggregate validation losses across batches and return epoch-level summary. 
-        
+        Predict essentiality for a (genes x cell lines) sub-grid.
+ 
+        For each (cell line, gene) pair, KNOCKOUT_SHIFT is subtracted from the
+        gene's position in the expression profile to simulate silencing. The profiles
+        are constructed on the fly, avoiding the need to materialise the full expanded
+        expression matrix in memory.
+ 
+        When delta mode is active (delta_training=True or delta=True), the
+        unperturbed prediction of each cell line is subtracted from the knockout
+        prediction, yielding the selective effect of the knockout. During training
+        both terms remain in the autograd graph so gradients flow through them.
+ 
+        Parameters
+        ----------
+            expression: torch.Tensor
+                Normalised expression matrix of shape (n_cell_lines, n_genes), on the model's device.
+            cell_idx: torch.LongTensor
+                Indices of the cell lines to include in the grid.
+            gene_idx: torch.LongTensor
+                Indices of the genes to knock out (one column of the grid per gene).
+            delta: bool or None
+                Override for the delta mode. If None, self.delta_training is used.
+                Pass False explicitly to obtain raw predictions at inference time
+                regardless of how the model was trained.
+ 
+        Returns
+        -------
+            torch.Tensor
+                Predictions of shape (n_genes, n_cell_lines).
         """
-        
-        batch_losses = [x['val_loss'] for x in outputs]
-        epoch_loss = torch.stack(batch_losses).mean()   # Combine losses
-        return {'val_loss': epoch_loss.item()}
-    
-    def evaluate(self, val_loader):
-        
-        """
-        Run full validation loop and return aggregated metrics dict.
-        
-        """
-        
-        outputs = [self.validation_step(batch) for batch in val_loader]
-        return self.validation_epoch_end(outputs)
 
-    def do_training(self, train_loader, optimizer):
-        
-        """
-        Run full training loop over one epoch and return aggregated metrics dict.
-        
-        """
-        
-        outputs = [self.training_step(batch, optimizer) for batch in train_loader]
-        return self.training_epoch_end(outputs)
-    
-    def predict(self, data_loader):
-        
-        """
-        Predict over a DataLoader, returning (y_true, y_pred) tensors on self.device. 
-        
-        """
-        
-        y_true = []
-        y_pred = []
-        self.eval()  
-        with torch.no_grad():
-            for batch in data_loader:
-                inputs, targets = batch
-                inputs, targets = inputs.to(self.device), targets.to(self.device)
-                out = self(inputs)  # Generate predictions
-                y_true.append(targets.cpu().numpy())
-                y_pred.append(out.detach().cpu().numpy())
-        y_true = np.concatenate(y_true).flatten()
-        y_pred = np.concatenate(y_pred).flatten()
-        return torch.tensor(y_true).to(self.device), torch.tensor(y_pred).to(self.device)
-    
-    def fit(self, train_loader, val_loader, model_dir, optimizer, epochs, decay_rate, save_model=True):
-        
-        """
-        Train for multiple epochs, validate each epoch, log metrics to Weights & Biases, optionally save the best model (by lowest val loss and best Spearman), and generate plots.
-        
-        """
-        best_val_loss = float('inf')
-        best_val_spearman = -float('inf')
-        self.train() 
-        history_train = []
-        history_val = []
+        if delta is None:
+            delta = bool(getattr(self, 'delta_training', False))
 
-        optimizer.zero_grad()
-        lr0 = optimizer.param_groups[0]['lr'] 
+        x_wt = expression[cell_idx] # (C, n_genes)
+        n_cells, n_genes = len(cell_idx), len(gene_idx)
 
-        for epoch in tqdm(range(epochs), desc="Training gMCS_Net", unit="epoch"):
-            
-            # ----- Training -----
-            train_epoch_end = self.do_training(train_loader, optimizer)
-            history_train.append(train_epoch_end)
-            
-            # ----- Validation -----
-            val_epoch_end = self.evaluate(val_loader)
-            history_val.append(val_epoch_end)
-            
-            # ----- Predictions for metrics/plots (train + val) -----
-            train_labels, train_predicts = self.predict(train_loader)
-            val_labels, val_predicts = self.predict(val_loader)
-            
-            # Save genes_activity as .csv if needed
-            # if hasattr(self, "genes_activity"):
-            #     save_path = f"D:/Laura/gMCS-EssNet/results/genes_activity_freeze_all_norm_{epoch}.csv"
-            #     df = pd.DataFrame(self.genes_activity.detach().cpu().numpy())  # Convertir a DataFrame
-            #     df.to_csv(save_path, index=False)
-            
+        # Build double-indexed knockout profiles: one per (cell line, gene) pair
+        x_ko = x_wt.unsqueeze(1).repeat(1, n_genes, 1) # (C, G, n_genes)
+        pos = gene_idx.view(1, -1, 1).expand(n_cells, -1, 1)
+        x_ko = x_ko.scatter_add(2, pos, torch.full(pos.shape, -self.shift,
+                                                   dtype=x_ko.dtype, device=x_ko.device))
 
-            # ----- Correlations -----
-            train_corr_pear = pearson_corr(train_predicts, train_labels) # compute correlation
-            train_corr_spearman = spearman_corr(train_predicts.cpu().detach().numpy(), train_labels.cpu())
-            
-            val_corr_pear = pearson_corr(val_predicts, val_labels) # compute correlation
-            val_corr_spearman = spearman_corr(val_predicts.cpu().detach().numpy(), val_labels.cpu())
-            
-            # ----- Binary MCC at fixed threshold -----
-            mcc_th = -0.6
-            train_predicts_binary = (train_predicts < mcc_th).to(torch.int).cpu().numpy()
-            train_labels_binary = (train_labels < mcc_th).to(torch.int).cpu().numpy()
-            train_mcc = matthews_corrcoef(train_labels_binary, train_predicts_binary)
-            
-            val_predicts_binary = (val_predicts < mcc_th).to(torch.int).cpu().numpy()
-            val_labels_binary = (val_labels < mcc_th).to(torch.int).cpu().numpy()
-            val_mcc = matthews_corrcoef(val_labels_binary, val_predicts_binary)
-    
-            # ----- Log metrics to Weights & Biases -----
-            wandb.log({"epoch": epoch,
-                        "train_loss": train_epoch_end['loss'],
-                        "val loss": val_epoch_end['val_loss'],
-                        "train_pear_corr": train_corr_pear,
-                        "train_spear_corr":  train_corr_spearman,
-                        "train_mcc": train_mcc,
-                        "val_pear_corr": val_corr_pear,
-                        "val_spear_corr": val_corr_spearman, 
-                        "val_mcc": val_mcc})
-
-            # Console progress snapshot every 10 epochs
-            if epoch % 10 == 0:
-                tqdm.write(
-                    f'[gMCS_Net][fit] Epoch {epoch}/{epochs} - '
-                    f'mean_train_loss: {train_epoch_end}, '
-                    f'mean_val_loss: {val_epoch_end}, '
-                    f'val_pear: {val_corr_pear}, val_spear: {val_corr_spearman}/n'
-                )  
-                
-            # ----- Save best model (by lowest val loss and best val spearman) -----
-            if save_model:
-                if (val_epoch_end['val_loss'] < best_val_loss and val_corr_spearman >= best_val_spearman):
-                    best_val_loss = val_epoch_end['val_loss']
-                    best_val_spearman = val_corr_spearman
-                    torch.save(self, model_dir + '/gMCS_Net_LELO_fold5_sd5_model.pt')
-            
-            # ----- Learning rate decay -----
-            optimizer.param_groups[0]['lr'] = lr0*(1/(1+decay_rate*epoch))
-            torch.cuda.empty_cache()
+        pred = self(x_ko.reshape(-1, self.gene_dim)).view(n_cells, n_genes)
         
-        # ----- Final diagnostic plots using last-epoch preds/labels -----
-        plot_real_vs_pred(
-                        title='Training',
-                        pred=train_predicts,
-                        labels=train_labels,
-                        spear_cor=train_corr_spearman,
-                        pear_cor=train_corr_pear,
-                        mcc = train_mcc,
-                        path=model_dir+'/pred_vs_real_train_gMCS_Net_LELO_fold5_sd5.png'
-                        )
-        
-        plot_real_vs_pred(
-                        title='Validation',
-                        pred=val_predicts,
-                        labels=val_labels,
-                        spear_cor=val_corr_spearman,
-                        pear_cor=val_corr_pear,
-                        mcc = val_mcc,
-                        path=model_dir+'/pred_vs_real_val_gMCS_Net_LELO_fold5_sd5.png'
-                        )
+        if delta:
+            pred = pred - self(x_wt).view(-1, 1)
+        return pred.T # (n_genes, n_cell_lines)
+
