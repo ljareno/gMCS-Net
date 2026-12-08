@@ -4,26 +4,14 @@
 #
 # SLKB (Synthetic Lethality Knowledge Base) collects double-knockout CRISPR
 # screens and several synthetic-lethality (SL) scores computed from them.
-# This script:
-#   1. Filters SLKB to gene pairs where both genes are among the 386 metabolic
-#      genes of the model, and to cell lines that can be matched to DepMap.
-#      Each SLKB cell line is mapped to its DepMap identifier (ACH-xxxxxx) and
-#      each gene symbol to its ENSEMBL identifier.
-#   2. Joins the gMCS-Net double-knockout predictions for these pairs with the
-#      single-gene predicted and observed (DepMap CRISPR) essentialities of
-#      each gene of the pair.
-#   3. Reads the SL scores predicted from three versions of the double-knockout
-#      feature (paired, mean-replaced and permuted double KO) and compares them
-#      with the observed SLKB scores:
-#        - bar plot of the uncentered correlation between predicted and
-#          observed scores, per SL score and double-KO version;
-#        - paired bootstrap of the difference in uncentered R^2
-#          (paired vs mean-replaced, paired vs permuted), shown as violin plots.
+# This script:Reads the SL scores predicted from three versions of the double-knockout feature 
+#(paired, mean-replaced and permuted double KO) and compares them with the observed SLKB scores:
+#   - bar plot of the uncentered correlation between predicted and observed scores, 
+#     per SL score and double-KO version;
+#   - paired bootstrap of the difference in uncentered R^2
+#     (paired vs mean-replaced, paired vs permuted), shown as violin plots.
 #
-# Inputs : SLKB_calculated_scores.csv, genes_index.txt, cell_index.txt,
-#          double-KO predictions for the SLKB pairs, gMCS-Net test predictions
-#          per fold, and the table of predicted SLKB scores
-#          (SLKB_data_with_same_model_predictions_wide.csv).
+# Inputs : table of predicted SLKB scores --> SLKB_data_with_same_model_predictions_wide.csv
 # Outputs: figures (correlation bar plot and bootstrap violin plots) and the
 #          bootstrap summary tables (fig_mean$table, fig_perm$table).
 # ==============================================================================
@@ -38,194 +26,6 @@ library(readr)
 library(tidyverse)
 library(ggplot2)
 library(stringr)
-
-
-########## Original data ########## 
-
-# All paths are relative to the gMCS-Net folder: run this script with it as the working directory
-SLKB_calculated_scores <- read_csv('./data/SLKB_calculated_scores.csv', 
-                                   col_types = cols(...1 = col_skip()))
-gene_index <- read.delim('./data/genes_index.txt',header = FALSE)
-cell_index <- read.delim('./data/cell_index.txt',header = FALSE)
-
-
-########## Filter ##########
-
-# Keep only pairs where both genes are among the 386 metabolic genes of the model
-SLKB_filtered <- SLKB_calculated_scores %>%
-  filter(gene_1 %in% gene_index$V2  & gene_2 %in% gene_index$V2 )
-
-# Remove SLKB cell lines that are not matched to a DepMap cell line below
-lines_remove <- c('293T', 'HELA', 'MEWO', 'PC9','RPE1')
-
-SLKB_filtered <- SLKB_filtered %>%
-  filter(!cell_line_origin %in% lines_remove)
-
-# Correspondence between SLKB cell line names and DepMap identifiers
-SLKB_name <-c('22RV1', 
-              'A375', 
-              'A549', 
-              'GI1', 
-              'HS936T', 
-              'HS944T', 
-              'HSC5', 
-              'IPC298', 
-              'JURKAT', 
-              'K562', 
-              'MEL202', 
-              'MELJUSO', 
-              'PATU8988S', 
-              'PK1')
-
-DepMap_name <- c('ACH-000956', 
-                 'ACH-000219', 
-                 'ACH-000681',
-                 'ACH-000756', 
-                 'ACH-000801', 
-                 'ACH-000632', 
-                 'ACH-001524', 
-                 'ACH-000915', 
-                 'ACH-000995', 
-                 'ACH-000551', 
-                 'ACH-001554', 
-                 'ACH-000881', 
-                 'ACH-000022', 
-                 'ACH-000307')
-
-cell_lines_match <- data.frame(SLKB_name = SLKB_name, 
-                               DepMap_name = DepMap_name)
-
-# Add DepMap cell line identifier and ENSEMBL identifiers of both genes
-aa <- match(SLKB_filtered$cell_line_origin, cell_lines_match$SLKB_name)
-SLKB_filtered$cell_line_DepMap <- cell_lines_match$DepMap_name[aa]
-
-bb <- match(SLKB_filtered$gene_1, gene_index$V2)
-SLKB_filtered$gene1_ensembl <- gene_index$V1[bb]
-
-cc <- match(SLKB_filtered$gene_2, gene_index$V2)
-SLKB_filtered$gene2_ensembl <- gene_index$V1[cc]
-
-colnames(SLKB_filtered)[1] <- 'gene1_symbol'
-colnames(SLKB_filtered)[2] <- 'gene2_symbol'
-
-# Keep identifiers, study and the SL scores of each scoring method
-SLKB_filtered <- SLKB_filtered %>%
-  select(gene1_symbol, gene1_ensembl,
-         gene2_symbol, gene2_ensembl,
-         cell_line_origin, cell_line_DepMap,
-         study_origin,
-         starts_with('gemini'),
-         starts_with('horlbeck'),
-         starts_with('mageck'),
-         starts_with('median'),
-         starts_with('sgrna'))
-
-
-########## Load double KO predictions ##########
-
-# Filtered SLKB table (same content as SLKB_filtered above, saved as SLKB_filtered.csv)
-SLKB_features <- read_csv('./data/SLKB_filtered.csv')
-gene_index <- read.delim('./data/genes_index.txt', header = FALSE)
-
-cell_index <- read.delim('./data/cell_index.txt', header = FALSE)
-
-# gMCS-Net double-knockout predictions, one per row of SLKB_features
-doub_KO <- read_csv('./results/SLKB2/doble_ko_SLKB_predicciones.csv')
-doub_KO <- doub_KO$doub_KO_mejorado
-
-
-########## gMCS-Net single-gene results ##########
-
-# Test rows of each of the 5 folds (cell line, gene, essentiality)
-test_rows_all <- lapply(1:5, function(i) {
-  file_path <- sprintf('./data/fold_%d_data_LELO.txt', i)
-  df <- read.table(file_path, header = TRUE, sep = '\t', stringsAsFactors = FALSE)
-  subset(df, group == 'Test')
-})
-
-test_data <- do.call(rbind, test_rows_all)
-test_data <- test_data[,-4]
-
-# gMCS-Net 'delta' predictions (knockout - wild type) for the test rows of each fold
-test_predictions <- unlist(lapply(1:5, function(i) {
-  file_path <- sprintf('./results/pruebas3/test_predictions_mlp_delta_fold%d_seed0.txt', i)
-  df <- read.table(file_path, header = FALSE, sep = '\t', stringsAsFactors = FALSE)
-  df[[1]]
-}))
-
-test_data$pred <- test_predictions
-test_data <- data.frame(test_data, row.names = NULL)
-
-# Drop the wild-type rows (no gene knocked out)
-gMCS_Net_results <- test_data[-which(test_data$gene == 'no_gene'),]
-
-
-########## SLKB predictions ##########
-
-SLKB_pred <- data.frame(gene1_symbol = SLKB_features$gene1_symbol, 
-                        gene1_ensembl = SLKB_features$gene1_ensembl, 
-                        gene2_symbol = SLKB_features$gene2_symbol, 
-                        gene2_ensembl = SLKB_features$gene2_ensembl, 
-                        cell_line_origin = SLKB_features$cell_line_origin,
-                        cell_line_DepMap = SLKB_features$cell_line_DepMap,
-                        doub_KO = doub_KO)
-
-
-#### Join predictions + experimental essentialities ####
-
-# Predicted essentiality of gene 1
-result <- SLKB_pred %>%
-  left_join(gMCS_Net_results %>% 
-              select(cell_line, gene, pred),
-            by = c('cell_line_DepMap' = 'cell_line',
-                   'gene1_ensembl' = 'gene')) %>%
-  rename(pred_gene1 = pred)
-pred_gene1 <- result$pred_gene1
-
-# Experimental essentiality of gene 1
-result <- SLKB_pred %>%
-  left_join(gMCS_Net_results %>% 
-              select(cell_line, gene, essentiality),
-            by = c('cell_line_DepMap' = 'cell_line',
-                   'gene1_ensembl' = 'gene')) %>%
-  rename(ess_gene1 = essentiality)
-ess_gene1 <- result$ess_gene1
-
-# Predicted essentiality of gene 2
-result <- SLKB_pred %>%
-  left_join(gMCS_Net_results %>% 
-              select(cell_line, gene, pred),
-            by = c('cell_line_DepMap' = 'cell_line',
-                   'gene2_ensembl' = 'gene')) %>%
-  rename(pred_gene2 = pred)
-pred_gene2 <- result$pred_gene2
-
-# Experimental essentiality of gene 2
-result <- SLKB_pred %>%
-  left_join(gMCS_Net_results %>% 
-              select(cell_line, gene, essentiality),
-            by = c('cell_line_DepMap' = 'cell_line',
-                   'gene2_ensembl' = 'gene')) %>%
-  rename(ess_gene2 = essentiality)
-ess_gene2 <- result$ess_gene2
-
-
-#### Final data frame ####
-
-SLKB_data <- data.frame(gene1_symbol = SLKB_features$gene1_symbol, 
-                        gene1_ensembl = gene_index$V1[match(SLKB_features$gene1_symbol, gene_index$V2)], 
-                        ess_g1_real = ess_gene1, 
-                        ess_g1_pred = pred_gene1,
-                        gene2_symbol = SLKB_features$gene2_symbol, 
-                        gene2_ensembl = gene_index$V1[match(SLKB_features$gene2_symbol, gene_index$V2)],
-                        ess_g2_real = ess_gene2, 
-                        ess_g2_pred = pred_gene2,
-                        cell_line_orogin = SLKB_features$cell_line_origin,
-                        cell_line_DepMap = SLKB_features$cell_line_DepMap,
-                        doub_KO = doub_KO)
-
-# Add original SLKB feature columns
-SLKB_data <- cbind(SLKB_data, SLKB_features[,8:dim(SLKB_features)[2]])
 
 
 ########## SLKB results ########## 
@@ -265,8 +65,8 @@ model_info <- tibble(suffix = c('pairedDKO', 'meanDKO', 'permutedDKO'),
 # Uncentered correlation coefficient: sum(x*y) / sqrt(sum(x^2) * sum(y^2)).
 #
 # Args:
-#   x, y  : numeric vectors of the same length
-#   na.rm : if TRUE, pairs where x or y is not finite are removed
+#   x, y: numeric vectors of the same length
+#   na.rm: if TRUE, pairs where x or y is not finite are removed
 #
 # Returns:
 #   A single numeric value.
@@ -331,8 +131,8 @@ ggplot(SLKB_nccorr, aes(x = SLKB_corr_pos, y = correlation, fill = model)) +
 # R^2 = (sum(a*p))^2 / (sum(a^2) * sum(p^2))
 #
 # Args:
-#   actual : observed values
-#   pred   : predicted values
+#   actual: observed values
+#   pred: predicted values
 #
 # Returns:
 #   A single numeric value.
@@ -421,8 +221,7 @@ ordered_levels <- str_wrap(pretty_labels[sort(names(pretty_labels))], width = wi
 
 metric_colours <- setNames(c('#2867A0', '#79509B', '#BC416C',
                              '#CD6D86', '#E34D59', '#E77989',
-                             '#E88E59')[seq_along(metric_info$var)],
-                           metric_info$var)
+                             '#E88E59')[seq_along(metric_info$var)], metric_info$var)
 
 # plot_bootstrap
 # Violin + box plot of the bootstrap Delta R^2 distributions (one per SL score),
@@ -499,12 +298,12 @@ target_vars <- metric_info$var
 # 1) pairedDKO vs meanDKO
 boot_paired_vs_mean <- map(target_vars, ~run_paired_bootstrap(SLKB_results, .x,
                                                               test_suffix = 'pairedDKO',
-                                                              ref_suffix  = 'meanDKO'))
+                                                              ref_suffix = 'meanDKO'))
 
 # 2) pairedDKO vs permutedDKO
 boot_paired_vs_perm <- map(target_vars, ~run_paired_bootstrap(SLKB_results, .x,
                                                               test_suffix = 'pairedDKO',
-                                                              ref_suffix  = 'permutedDKO'))
+                                                              ref_suffix = 'permutedDKO'))
 
 
 #### Visualization ####

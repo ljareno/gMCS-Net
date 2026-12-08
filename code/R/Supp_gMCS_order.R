@@ -11,9 +11,9 @@
 # Input: table of SLKB scores with out-of-fold predictions and the order of the
 #         smallest shared gMCS of each pair (CSV read below).
 # Output: - box plots of the residuals per SL score, gMCS order and double-KO version;
-#         - tabla_p: median residual per gene pair and Mann-Whitney P-value of
+#         - table_p: median residual per gene pair and Mann-Whitney P-value of
 #           each gMCS order against pairs without a shared gMCS;
-#         - tabla_supp: the same results formatted as a supplementary table,
+#         - table_supp: the same results formatted as a supplementary table,
 #           'median residual (P)' per SL score, gMCS order and double-KO version.
 # ==============================================================================
 
@@ -112,7 +112,7 @@ ggplot(order_df) + aes(x = gmcs_order, fill = KO_type) +
                                'Mean-replaced double KO' = '#E27C64',
                                'Permuted double KO' = '#deb74d')) +
   labs(x = 'Smallest gMCS shared by the gene pair',
-       y = 'SL score residual (observed − predicted)',
+       y = 'SL score residual (observed - predicted)',
        fill = NULL,
        title = 'SL score residuals by smallest shared gMCS')
 
@@ -125,37 +125,42 @@ residuals <- sl %>%
          Paired = Observed_SL - OOF_same_model_real_doubKO,
          Mean = Observed_SL - OOF_same_model_mean_doubKO,
          Permuted = Observed_SL - OOF_permuted_doubKO_mean) %>%
-  select(Target, par, gmcs_order, Paired, Mean, Permuted) %>%
-  pivot_longer(cols = c(Paired, Mean, Permuted), names_to = 'KO_type', values_to = 'residual')
+  select(Target, par, gmcs_order, Paired, Mean, Permuted)
 
 # The same pair appears in several cell lines: residuals are averaged per pair so that
-# repeated observations are not counted as independent
+# repeated observations are not counted as independent (one column per double-KO version)
 residuals_par <- residuals %>%
-  group_by(Target, KO_type, gmcs_order, par) %>%
-  summarise(residual = mean(residual), .groups = 'drop')
-
-# Each gMCS order against the pairs without a shared gMCS (two-sided Mann-Whitney test)
-table_p <- residuals_par %>%
   filter(gmcs_order != 0) %>%
-  group_by(Target, KO_type, gmcs_order) %>%
+  group_by(Target, gmcs_order, par) %>%
+  summarise(across(c(Paired, Mean, Permuted), mean), .groups = 'drop')
+
+# For each SL score and gMCS order, the absolute residual (distance to zero) of each gene pair
+# with the paired double KO is compared with that of the same pair with the mean-replaced or
+# permuted double KO (one-sided paired Wilcoxon signed-rank test; H1: the paired double KO
+# brings the residual closer to zero)
+table_p <- residuals_par %>%
+  group_by(Target, gmcs_order) %>%
   summarise(n_pairs = n(),
-            mediana = round(median(residual), 2),
-            p = signif(wilcox.test(residual,
-                                   residuals_par$residual[residuals_par$Target == first(Target) &
-                                                            residuals_par$KO_type == first(KO_type) &
-                                                            residuals_par$gmcs_order == 0])$p.value, 2),
+            median_Paired = median(Paired),
+            median_Mean = median(Mean),
+            median_Permuted = median(Permuted),
+            p_Mean = signif(wilcox.test(abs(Paired), abs(Mean), paired = TRUE,
+                                        alternative = 'less')$p.value, 2),
+            p_Permuted = signif(wilcox.test(abs(Paired), abs(Permuted), paired = TRUE,
+                                            alternative = 'less')$p.value, 2),
             .groups = 'drop') %>%
-  mutate(Target = nombres_score[Target]) %>%
-  arrange(Target, desc(gmcs_order), factor(KO_type, levels = c('Paired', 'Mean', 'Permuted')))
+  mutate(Target = factor(names_score[Target], levels = names_score)) %>%
+  arrange(Target, desc(gmcs_order))
 
 
 ########## Supplementary table ##########
 
-# Median residual (P-value) per SL score, gMCS order and double-KO version
+# Median residual per SL score, gMCS order and double-KO version; for the mean-replaced and
+# permuted double KO, the P-value of the comparison with the paired double KO is shown in parentheses
 
 # format_p
 # Formats P-values: two decimals if P >= 0.01, otherwise scientific notation with
-# superscript exponent (e.g. 6.3·10⁻⁴).
+# superscript exponent (e.g. 6.3?10??????).
 #
 # Args:
 #   p: numeric vector of P-values
@@ -164,21 +169,28 @@ table_p <- residuals_par %>%
 #   Character vector of formatted P-values.
 
 format_p <- function(p) {
-  ifelse(p >= 0.01,
-         sprintf('%.2f', p),
-         paste0(sub('e.*', '', sprintf('%.1e', p)), '·10',
-                chartr('-0123456789', '⁻⁰¹²³⁴⁵⁶⁷⁸⁹',
-                       as.character(as.integer(sub('.*e', '', sprintf('%.1e', p)))))))
+  # Superscript characters for the exponent (minus sign and digits 0-9)
+  sup <- c("-" = "\u207B", "0" = "\u2070", "1" = "\u00B9", "2" = "\u00B2", "3" = "\u00B3",
+           "4" = "\u2074", "5" = "\u2075", "6" = "\u2076", "7" = "\u2077", "8" = "\u2078", "9" = "\u2079")
+  sapply(p, function(x) {
+    if (x >= 0.01) return(sprintf("%.2f", x))
+    sci <- sprintf("%.1e", x)
+    mantissa <- sub("e.*", "", sci)
+    exponent <- as.character(as.integer(sub(".*e", "", sci)))
+    superscript <- paste(sup[strsplit(exponent, "")[[1]]], collapse = "")
+    paste0(mantissa, "\u00B7", "10", superscript)
+  })
 }
+
+# Median residual with a typographic minus sign
+format_median <- function(x) sub("-", "\u2212", sprintf("%.2f", x))
 
 # One row per SL score and gMCS order; one column per double-KO version
 table_supp <- table_p %>%
-  mutate(valor = paste0(sub('-', '−', sprintf('%.2f', median_box)), ' (', format_p(p), ')'),
-         KO_type = factor(KO_type, levels = c('Paired', 'Mean', 'Permuted'),
-                          labels = c('Paired double KO', 'Mean-replaced double KO', 'Permuted double KO'))) %>%
-  select(Target, gmcs_order, n_pairs, KO_type, valor) %>%
-  pivot_wider(names_from = KO_type, values_from = valor) %>%
-  rename(Score = Target, `Smallest shared gMCS` = gmcs_order, Pairs = n_pairs)
-
-print(as.data.frame(table_supp), row.names = FALSE)
+  transmute(Score = Target,
+            `Smallest shared gMCS` = gmcs_order,
+            Pairs = n_pairs,
+            `Paired double KO` = format_median(median_Paired),
+            `Mean-replaced double KO` = paste0(format_median(median_Mean), " (", format_p(p_Mean), ")"),
+            `Permuted double KO` = paste0(format_median(median_Permuted), " (", format_p(p_Permuted), ")"))
 

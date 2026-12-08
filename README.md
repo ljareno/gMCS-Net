@@ -284,8 +284,7 @@ The manuscript analyses 1,103 cancer cell lines, 386 metabolic genes and 2,983 b
 The fold files are created by `code/R/K_fold_cross_validation.R`. The downstream analyses use these additional files in `data/`:
 
 * **`cell_lines.xlsx`**: DepMap cell-line metadata, including the lineage of each cell line.
-* **`SLKB_calculated_scores.csv`**: synthetic-lethality scores downloaded from SLKB.
-* **`SLKB_data.csv`** and **`SLKB_data_full.csv`**: SLKB gene pairs and cell lines with the single- and double-knockout features used by the KAN notebook.
+* **`SLKB_data.csv`**: SLKB gene pairs and cell lines with the single- and double-knockout features used by the KAN notebook.
 * **`tasks/`**: input data for the model with the gMCSs of all metabolic tasks, created by `code/R/prepare_tasks_data.R` from `gMCSs_tasks.txt`, `genes_index_tasks.txt` and the DepMap 24Q4 files in `DepMap_24Q4/`.
 
 
@@ -451,8 +450,9 @@ The scripts in `code/R/` read the input data from `data/` and the gMCS-Net predi
 | [`interpretability.R`](code/R/interpretability.R) | Classifies the genes according to the activation of the gene layer of the fold-2 model. |
 | [`prepare_tasks_data.R`](code/R/prepare_tasks_data.R) | Builds `data/tasks/`, the input data with the gMCSs of all 57 metabolic tasks. |
 | [`metrics_tasks.R`](code/R/metrics_tasks.R) | Evaluates the model trained with `train_tasks.py`. Requires `AuxFunctions.R` to be loaded first. |
-| [`SLKB.R`](code/R/SLKB.R) | Filters SLKB to the genes and cell lines of the model and compares the predicted and observed synthetic-lethality scores. |
+| [`SLKB.R`](code/R/SLKB.R) | Compares the predicted and observed synthetic-lethality scores. |
 | [`Supp_gMCS_order.R`](code/R/Supp_gMCS_order.R) | Residuals of the predicted synthetic-lethality scores by the order of the smallest gMCS shared by each gene pair. |
+| [`Supp_SLKB_outlier.R`](code/R/Supp_SLKB_outlier.R) | Analyzes the influence of a single observation on the MAGeCK Z score results. |
 
 `metrics.R` must be run before `general_vs_selective.R` and `false_negatives.R`, which read the XGBoost predictions it saves.
 
@@ -498,16 +498,14 @@ gMCS-Net-predicted double-knockout essentiality is used as an additional feature
 
 This SLKB analysis is downstream of the core `train.py` / `predict.py` cross-validation workflow described above, and is run in these steps:
 
-1. [`code/R/SLKB.R`](code/R/SLKB.R) (section *Filter*): filters the SLKB scores (`data/SLKB_calculated_scores.csv`) to the 386 genes and to the cell lines that can be matched to DepMap (`data/SLKB_filtered.csv`).
-2. [`code/python/doble_ko_SLKB.py`](code/python/doble_ko_SLKB.py): predicts the double knockout of every gene pair with the model of the fold whose test set contains the cell line, so the cell line was never seen during training:
+1. [`code/python/doble_ko_SLKB.py`](code/python/doble_ko_SLKB.py): predicts the double knockout of every gene pair with the model of the fold whose test set contains the cell line, so the cell line was never seen during training:
 
     ```bash
-    python code/python/doble_ko_SLKB.py --seed 0 --slkb data/SLKB_filtered.csv --checkpoint-dir results/cross-validation/sd5 --output results/SLKB/doble_ko_SLKB_predicciones.csv
+    python code/python/doble_ko_SLKB.py --seed 0 --slkb data/SLKB_filtered.csv --checkpoint-dir results/cross-validation/sd5 --output results/SLKB/double_ko_SLKB_predictions.csv
     ```
-
-3. [`code/R/SLKB.R`](code/R/SLKB.R) (sections *Load double KO predictions* to *SLKB predictions*): joins the double-knockout predictions with the predicted and experimental single-knockout essentiality of each gene of the pair. This is the table used by the KAN notebook (`data/SLKB_data.csv`).
-4. [`code/python/SLKB_KAN_real_and_predSingles_OUTLIER_INCLUDED-with-gMCS-analysis.ipynb`](code/python/SLKB_KAN_real_and_predSingles_OUTLIER_INCLUDED-with-gMCS-analysis.ipynb): uses the single-knockout essentiality scores together with the gMCS-Net predicted double-knockout essentiality to train and evaluate the MultKAN models described in the manuscript. Its outputs are saved in `results/SLKB/`. Run it with the `gMCS-Net` folder as the working directory.
-5. [`code/R/SLKB.R`](code/R/SLKB.R) (sections *SLKB results* to *Bootstrap*) and [`code/R/Supp_gMCS_order.R`](code/R/Supp_gMCS_order.R): compare the predicted and observed synthetic-lethality scores, using the KAN predictions in `results/SLKB/`.
+2. [`code/R/SLKB.R`](code/R/SLKB.R) (sections *Load double KO predictions* to *SLKB predictions*): joins the double-knockout predictions with the predicted and experimental single-knockout essentiality of each gene of the pair. This is the table used by the KAN notebook (`data/SLKB_data.csv`).
+3. [`code/python/SLKB_KAN_real_and_predSingles_OUTLIER_INCLUDED-with-gMCS-analysis.ipynb`](code/python/SLKB_KAN_real_and_predSingles_OUTLIER_INCLUDED-with-gMCS-analysis.ipynb): uses the single-knockout essentiality scores together with the gMCS-Net predicted double-knockout essentiality to train and evaluate the MultKAN models described in the manuscript. Its outputs are saved in `results/SLKB/`. Run it with the `gMCS-Net` folder as the working directory.
+4. [`code/R/SLKB.R`](code/R/SLKB.R) (sections *SLKB results* to *Bootstrap*) and [`code/R/Supp_gMCS_order.R`](code/R/Supp_gMCS_order.R): compare the predicted and observed synthetic-lethality scores, using the KAN predictions in `results/SLKB/`.
 
 <p align="right">(<a href="#top">back to top</a>)</p>
 
